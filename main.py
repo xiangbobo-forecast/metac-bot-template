@@ -56,7 +56,7 @@ from free_research import (
     market_anchors,
     wikipedia,
 )
-from llm_guard import GuardedForecaster, guarded_invoke
+from llm_guard import GuardedForecaster, guarded_invoke, GROQ_FALLBACKS, fit_for_model
 from numeric_tools import smooth_distribution, clamp_to_allowed
 
 dotenv.load_dotenv()
@@ -173,7 +173,37 @@ class FallTemplateBot2026(ForecastBot):
             return await guarded_invoke(HELPER_MODEL, prompt, attempts=3)
         except Exception as e:
             logger.warning(f"Helper model failed ({e}); trying {HELPER_FALLBACK_MODEL}")
+        try:
             return await guarded_invoke(HELPER_FALLBACK_MODEL, prompt, attempts=2)
+        except Exception as e:
+            logger.warning(f"Helper fallback failed ({e}); trying Groq")
+        last: Exception | None = None
+        for gm in GROQ_FALLBACKS:
+            try:
+                return await guarded_invoke(gm, prompt, attempts=2)
+            except Exception as e:
+                last = e
+        assert last is not None
+        raise last
+
+    async def _structure_output_fb(self, text, output_type, model=None, **kw):
+        """Parser on Gemini flash-lite; when it is rate-limited/down, parse with Groq instead."""
+        try:
+            return await structure_output(text, output_type, model=model, **kw)
+        except Exception as e:
+            logger.warning(f"Parser {getattr(model, 'model', model)} failed ({str(e)[:160]}); trying Groq")
+        last: Exception | None = None
+        for gm in GROQ_FALLBACKS:
+            try:
+                return await structure_output(
+                    fit_for_model(gm, text), output_type,
+                    model=GeneralLlm(model=gm, temperature=0, timeout=90, allowed_tries=2), **kw,
+                )
+            except Exception as e:
+                last = e
+                logger.warning(f"Groq parser {gm} failed ({str(e)[:160]})")
+        assert last is not None
+        raise last
 
     async def _write_queries(self, question: MetaculusQuestion) -> dict:
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -379,7 +409,7 @@ class FallTemplateBot2026(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        binary_prediction: BinaryPrediction = await structure_output(
+        binary_prediction: BinaryPrediction = await self._structure_output_fb(
             reasoning,
             BinaryPrediction,
             model=self.get_llm("parser", "llm"),
@@ -455,7 +485,7 @@ class FallTemplateBot2026(ForecastBot):
         )
         reasoning = await self._forecast_invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
-        predicted_option_list: PredictedOptionList = await structure_output(
+        predicted_option_list: PredictedOptionList = await self._structure_output_fb(
             text_to_structure=reasoning,
             output_type=PredictedOptionList,
             model=self.get_llm("parser", "llm"),
@@ -564,7 +594,7 @@ class FallTemplateBot2026(ForecastBot):
             - Turn any values that are in scientific notation into regular numbers.
             """
         )
-        percentile_list: list[Percentile] = await structure_output(
+        percentile_list: list[Percentile] = await self._structure_output_fb(
             reasoning,
             list[Percentile],
             model=self.get_llm("parser", "llm"),
@@ -660,7 +690,7 @@ class FallTemplateBot2026(ForecastBot):
             - If percentiles are not explicitly given (e.g. only a single value is given) please don't return a parsed output, but rather indicate that the answer is not explicitly given in the text.
             """
         )
-        date_percentile_list: list[DatePercentile] = await structure_output(
+        date_percentile_list: list[DatePercentile] = await self._structure_output_fb(
             reasoning,
             list[DatePercentile],
             model=self.get_llm("parser", "llm"),

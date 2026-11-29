@@ -53,6 +53,18 @@ def estimate_tokens(text: str) -> int:
     return int(len(text) / 3.3) + 50
 
 
+GROQ_FALLBACKS = ("groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b")
+GROQ_MAX_CHARS = 18000  # Groq free tier: 8K tokens/min per model, keep prompts ~5.5K tokens
+
+
+def fit_for_model(model: str, prompt: str) -> str:
+    """Groq free tier can't take long prompts; keep the head (question) and tail (instructions)."""
+    if str(model).startswith("groq/") and len(prompt) > GROQ_MAX_CHARS:
+        head = GROQ_MAX_CHARS - 4000
+        return prompt[:head] + "\n\n...[research trimmed to fit model limit]...\n\n" + prompt[-4000:]
+    return prompt
+
+
 def _is_rate_limit(e: Exception) -> bool:
     s = f"{type(e).__name__} {e}".lower()
     return any(k in s for k in ["429", "resource_exhausted", "ratelimit", "rate limit", "quota", "tokens per minute", "perminute"])
@@ -76,7 +88,12 @@ class GuardedForecaster:
     def __init__(
         self,
         primary: str = "gemini/gemma-4-31b-it",
-        fallbacks: tuple[str, ...] = ("gemini/gemini-3.1-flash-lite", "gemini/gemini-3.5-flash"),
+        fallbacks: tuple[str, ...] = (
+            "gemini/gemini-3.1-flash-lite",
+            "gemini/gemini-3.5-flash",
+            "groq/openai/gpt-oss-120b",
+            "groq/openai/gpt-oss-20b",
+        ),
         primary_tpm: int = 14000,
         primary_attempts: int = 4,
         temperature: float = 0.3,
@@ -93,6 +110,7 @@ class GuardedForecaster:
         self.last_model_used = primary
 
     async def _try(self, llm: GeneralLlm, prompt: str, attempts: int, limiter: TokenWindowLimiter | None) -> str:
+        prompt = fit_for_model(llm.model, prompt)
         last: Exception | None = None
         for i in range(attempts):
             try:
@@ -141,6 +159,7 @@ async def guarded_invoke(llm: GeneralLlm | str, prompt: str, attempts: int = 4) 
     """Retry helper for helper models (query writer / summarizer)."""
     if isinstance(llm, str):
         llm = GeneralLlm(model=llm, allowed_tries=1, timeout=90)
+    prompt = fit_for_model(llm.model, prompt)
     last: Exception | None = None
     for i in range(attempts):
         try:
@@ -149,6 +168,8 @@ async def guarded_invoke(llm: GeneralLlm | str, prompt: str, attempts: int = 4) 
             last = e
             d = _retry_delay(e, 20) if _is_rate_limit(e) else 6 * (i + 1)
             logger.warning(f"{llm.model} helper attempt {i+1} failed ({str(e)[:120]}); retry in {d:.0f}s")
+            if _is_rate_limit(e) and "quota" in str(e).lower():
+                break  # daily quota gone; retrying won't help
             if i < attempts - 1:
                 await asyncio.sleep(d)
     assert last is not None
