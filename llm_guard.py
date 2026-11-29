@@ -65,6 +65,20 @@ def fit_for_model(model: str, prompt: str) -> str:
     return prompt
 
 
+# Groq free tier counts input + output against 8K tokens/min per model; share one window per model.
+_GROQ_LIMITERS: dict[str, TokenWindowLimiter] = {}
+GROQ_TPM_BUDGET = 6500
+GROQ_OUTPUT_RESERVE = 1500
+
+
+def groq_limiter(model: str) -> TokenWindowLimiter | None:
+    if not str(model).startswith("groq/"):
+        return None
+    if model not in _GROQ_LIMITERS:
+        _GROQ_LIMITERS[model] = TokenWindowLimiter(GROQ_TPM_BUDGET)
+    return _GROQ_LIMITERS[model]
+
+
 def _is_rate_limit(e: Exception) -> bool:
     s = f"{type(e).__name__} {e}".lower()
     return any(k in s for k in ["429", "resource_exhausted", "ratelimit", "rate limit", "quota", "tokens per minute", "perminute"])
@@ -76,6 +90,10 @@ def _is_transient(e: Exception) -> bool:
 
 
 def _retry_delay(e: Exception, default: float) -> float:
+    g = re.search(r"try again in\s*(?:([0-9]+)m)?([0-9]+(?:\.[0-9]+)?)(ms|s)", str(e), re.I)
+    if g:
+        secs = float(g.group(2)) / (1000 if g.group(3).lower() == "ms" else 1) + 60 * float(g.group(1) or 0)
+        return min(secs + 2, 70)
     m = re.search(r"retry(?:delay)?[\"' :]*\s*(?:in\s*)?([0-9]+(?:\.[0-9]+)?)\s*s", str(e), re.I)
     if m:
         return min(float(m.group(1)) + 2, 70)
@@ -111,11 +129,15 @@ class GuardedForecaster:
 
     async def _try(self, llm: GeneralLlm, prompt: str, attempts: int, limiter: TokenWindowLimiter | None) -> str:
         prompt = fit_for_model(llm.model, prompt)
+        g = groq_limiter(llm.model)
+        if g:
+            limiter, attempts = g, max(attempts, 5)
+        extra = GROQ_OUTPUT_RESERVE if g else 0
         last: Exception | None = None
         for i in range(attempts):
             try:
                 if limiter:
-                    await limiter.acquire(estimate_tokens(prompt))
+                    await limiter.acquire(estimate_tokens(prompt) + extra)
                 return await llm.invoke(prompt)
             except Exception as e:
                 last = e
@@ -160,15 +182,18 @@ async def guarded_invoke(llm: GeneralLlm | str, prompt: str, attempts: int = 4) 
     if isinstance(llm, str):
         llm = GeneralLlm(model=llm, allowed_tries=1, timeout=90)
     prompt = fit_for_model(llm.model, prompt)
+    g = groq_limiter(llm.model)
     last: Exception | None = None
     for i in range(attempts):
         try:
+            if g:
+                await g.acquire(estimate_tokens(prompt) + GROQ_OUTPUT_RESERVE)
             return await llm.invoke(prompt)
         except Exception as e:
             last = e
             d = _retry_delay(e, 20) if _is_rate_limit(e) else 6 * (i + 1)
             logger.warning(f"{llm.model} helper attempt {i+1} failed ({str(e)[:120]}); retry in {d:.0f}s")
-            if _is_rate_limit(e) and "quota" in str(e).lower():
+            if _is_rate_limit(e) and "quota" in str(e).lower() and "per minute" not in str(e).lower():
                 break  # daily quota gone; retrying won't help
             if i < attempts - 1:
                 await asyncio.sleep(d)
