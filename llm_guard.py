@@ -71,6 +71,14 @@ GROQ_TPM_BUDGET = 6500
 GROQ_OUTPUT_RESERVE = 1500
 
 
+DEAD_MODELS: set[str] = set()  # models whose daily quota is gone for this run
+
+
+def _is_daily_cap(e: Exception) -> bool:
+    s = str(e).lower()
+    return "per day" in s or "(tpd)" in s or "(rpd)" in s
+
+
 def groq_limiter(model: str) -> TokenWindowLimiter | None:
     if not str(model).startswith("groq/"):
         return None
@@ -129,6 +137,8 @@ class GuardedForecaster:
 
     async def _try(self, llm: GeneralLlm, prompt: str, attempts: int, limiter: TokenWindowLimiter | None) -> str:
         prompt = fit_for_model(llm.model, prompt)
+        if llm.model in DEAD_MODELS:
+            raise RuntimeError(f"{llm.model} daily quota exhausted earlier in this run")
         g = groq_limiter(llm.model)
         if g:
             limiter, attempts = g, max(attempts, 5)
@@ -141,6 +151,10 @@ class GuardedForecaster:
                 return await llm.invoke(prompt)
             except Exception as e:
                 last = e
+                if _is_daily_cap(e):
+                    DEAD_MODELS.add(llm.model)
+                    logger.warning(f"{llm.model} daily quota exhausted; skipping it for the rest of this run")
+                    raise
                 if _is_rate_limit(e):
                     d = _retry_delay(e, 30)
                 elif _is_transient(e):
@@ -182,6 +196,8 @@ async def guarded_invoke(llm: GeneralLlm | str, prompt: str, attempts: int = 4) 
     if isinstance(llm, str):
         llm = GeneralLlm(model=llm, allowed_tries=1, timeout=90)
     prompt = fit_for_model(llm.model, prompt)
+    if llm.model in DEAD_MODELS:
+        raise RuntimeError(f"{llm.model} daily quota exhausted earlier in this run")
     g = groq_limiter(llm.model)
     last: Exception | None = None
     for i in range(attempts):
@@ -191,6 +207,9 @@ async def guarded_invoke(llm: GeneralLlm | str, prompt: str, attempts: int = 4) 
             return await llm.invoke(prompt)
         except Exception as e:
             last = e
+            if _is_daily_cap(e):
+                DEAD_MODELS.add(llm.model)
+                break
             d = _retry_delay(e, 20) if _is_rate_limit(e) else 6 * (i + 1)
             logger.warning(f"{llm.model} helper attempt {i+1} failed ({str(e)[:120]}); retry in {d:.0f}s")
             if _is_rate_limit(e) and "quota" in str(e).lower() and "per minute" not in str(e).lower():
