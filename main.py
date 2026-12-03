@@ -186,8 +186,10 @@ class FallTemplateBot2026(ForecastBot):
         assert last is not None
         raise last
 
-    async def _structure_output_fb(self, text, output_type, model=None, **kw):
+    async def _structure_output_fb(self, text=None, output_type=None, model=None, text_to_structure=None, **kw):
         """Parser on Gemini flash-lite; when it is rate-limited/down, parse with Groq instead."""
+        if text is None:
+            text = text_to_structure
         try:
             return await structure_output(text, output_type, model=model, **kw)
         except Exception as e:
