@@ -191,6 +191,24 @@ class GuardedForecaster:
         raise last
 
 
+async def _invoke_specific(self, model: str, prompt: str) -> str:
+    """Ask one specific model first (diverse-ensemble sample); on failure use the normal fallback chain."""
+    if model == self.primary_name:
+        return await self.invoke(prompt)
+    llm = next((f for f in self.fallbacks if f.model == model), None)
+    if llm is not None:
+        try:
+            out = await self._try(llm, prompt, 3, None)
+            self.last_model_used = llm.model
+            return out
+        except Exception as e:
+            logger.warning(f"Ensemble model {model} failed ({str(e)[:160]}); using normal chain")
+    return await self.invoke(prompt)
+
+
+GuardedForecaster.invoke_specific = _invoke_specific
+
+
 async def guarded_invoke(llm: GeneralLlm | str, prompt: str, attempts: int = 4) -> str:
     """Retry helper for helper models (query writer / summarizer)."""
     if isinstance(llm, str):

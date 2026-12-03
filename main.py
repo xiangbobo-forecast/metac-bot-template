@@ -155,6 +155,16 @@ class FallTemplateBot2026(ForecastBot):
         """Gemma with throttle/retry; falls back to flash-lite / 3.5-flash."""
         return await self._forecaster.invoke(prompt)
 
+    # Diverse ensemble for binary questions (idea from Summer 2026 FutureEval top bots: several
+    # different models forecast independently, median is submitted). Same number of calls as before
+    # (3 per question), just spread over 3 different models instead of 3 Gemma samples.
+    ENSEMBLE_MODELS = (
+        "gemini/gemma-4-31b-it",
+        "gemini/gemini-3.5-flash",
+        "groq/openai/gpt-oss-120b",
+    )
+    _binary_sample_counter: dict = {}
+
     async def run_research(self, question: MetaculusQuestion) -> str:
         async with self._concurrency_limiter:
             try:
@@ -403,8 +413,11 @@ class FallTemplateBot2026(ForecastBot):
         question: BinaryQuestion,
         prompt: str,
     ) -> ReasonedPrediction[float]:
-        reasoning = await self._forecast_invoke(prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
+        n = self._binary_sample_counter.get(getattr(question, "id_of_post", None) or question.page_url, 0)
+        self._binary_sample_counter[getattr(question, "id_of_post", None) or question.page_url] = n + 1
+        ens_model = self.ENSEMBLE_MODELS[n % len(self.ENSEMBLE_MODELS)]
+        reasoning = await self._forecaster.invoke_specific(ens_model, prompt)
+        logger.info(f"Reasoning for URL {question.page_url} (sample {n}, model {ens_model}): {reasoning}")
         parsing_instructions = clean_indents(
             f"""
             The text given to you is trying to give a probability forecast for a binary question.
