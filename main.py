@@ -196,7 +196,7 @@ class FallTemplateBot2026(ForecastBot):
         assert last is not None
         raise last
 
-    async def _structure_output_fb(self, text=None, output_type=None, model=None, text_to_structure=None, reask=None, **kw):
+    async def _structure_output_fb(self, text=None, output_type=None, model=None, text_to_structure=None, reask=None, reask_prompt="", **kw):
         """Parse; if every parser finds no final answer and `reask` is given, ask the forecaster once
         to state just its final answer, then parse that."""
         if text is None:
@@ -207,9 +207,11 @@ class FallTemplateBot2026(ForecastBot):
             if reask is None or "No JSON" not in str(e):
                 raise
             logger.warning(f"No final answer found in reasoning; re-asking forecaster once")
+            i = reask_prompt.find("The last thing you write")
+            fmt = reask_prompt[i:] if i >= 0 else ""
             tail = await reask(
                 "Below is your earlier forecast reasoning. It did not end with a final answer in the required format. "
-                "Do not redo the analysis. Write ONLY the final answer in exactly the format the original instructions asked for.\n\n"
+                "Do not redo the analysis. Write ONLY the final answer.\n" + fmt + "\n\nYour earlier reasoning:\n"
                 + text[-6000:]
             )
             return await self._structure_output_fb_once(text + "\n\nFINAL ANSWER:\n" + tail, output_type, model, **kw)
@@ -445,6 +447,7 @@ class FallTemplateBot2026(ForecastBot):
             BinaryPrediction,
             model=self.get_llm("parser", "llm"),
             reask=lambda q: self._forecaster.invoke_specific(ens_model, q),
+            reask_prompt=prompt,
             num_validation_samples=self._structure_output_validation_samples,
             additional_instructions=parsing_instructions,
         )
@@ -522,6 +525,7 @@ class FallTemplateBot2026(ForecastBot):
             output_type=PredictedOptionList,
             model=self.get_llm("parser", "llm"),
             reask=self._forecast_invoke,
+            reask_prompt=prompt,
             num_validation_samples=self._structure_output_validation_samples,
             additional_instructions=parsing_instructions,
         )
@@ -632,6 +636,7 @@ class FallTemplateBot2026(ForecastBot):
             list[Percentile],
             model=self.get_llm("parser", "llm"),
             reask=self._forecast_invoke,
+            reask_prompt=prompt,
             additional_instructions=parsing_instructions,
             num_validation_samples=self._structure_output_validation_samples,
         )
