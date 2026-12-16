@@ -23,7 +23,7 @@ import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 import httpx
@@ -88,8 +88,16 @@ def _parse_iso(s) -> datetime | None:
 # --------------------------------------------------------------------- news
 
 
-async def google_news(query: str, max_items: int = 8, days: int | None = None) -> list[dict]:
-    q = query + (f" when:{days}d" if days else "")
+async def google_news(
+    query: str, max_items: int = 8, days: int | None = None, as_of: datetime | None = None
+) -> list[dict]:
+    """as_of (backtests): only headlines published before that moment (Google `before:`/`after:`
+    operators are day-granular, so items are also filtered by their own pubDate)."""
+    if as_of is not None:
+        start = as_of - timedelta(days=days or 120)
+        q = f"{query} after:{start:%Y-%m-%d} before:{as_of:%Y-%m-%d}"
+    else:
+        q = query + (f" when:{days}d" if days else "")
     url = (
         "https://news.google.com/rss/search?q="
         + urllib.parse.quote_plus(q)
@@ -111,6 +119,8 @@ async def google_news(query: str, max_items: int = 8, days: int | None = None) -
             except Exception:
                 pass
             items.append({"title": title, "source": src, "date": dt, "via": "GoogleNews"})
+        if as_of is not None:
+            items = [it for it in items if it["date"] is not None and it["date"] <= as_of]
         items.sort(key=lambda x: x["date"] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
         return items[:max_items]
     except Exception as e:
@@ -122,7 +132,7 @@ _gdelt_lock: asyncio.Lock | None = None
 _gdelt_last = 0.0
 
 
-async def gdelt(query: str, max_items: int = 8, timespan: str = "30d") -> list[dict]:
+async def gdelt(query: str, max_items: int = 8, timespan: str = "30d", as_of: datetime | None = None) -> list[dict]:
     global _gdelt_lock, _gdelt_last
     if _gdelt_lock is None:
         _gdelt_lock = asyncio.Lock()
@@ -133,8 +143,13 @@ async def gdelt(query: str, max_items: int = 8, timespan: str = "30d") -> list[d
     url = (
         "https://api.gdeltproject.org/api/v2/doc/doc?query="
         + urllib.parse.quote(q)
-        + f"&mode=artlist&maxrecords={max_items}&format=json&timespan={timespan}&sort=datedesc&sourcelang=english"
+        + f"&mode=artlist&maxrecords={max_items}&format=json&sort=datedesc&sourcelang=english"
     )
+    if as_of is not None:
+        start = as_of - timedelta(days=30)
+        url += f"&startdatetime={start:%Y%m%d%H%M%S}&enddatetime={as_of:%Y%m%d%H%M%S}"
+    else:
+        url += f"&timespan={timespan}"
     try:
         async with _gdelt_lock:
             wait = 5.5 - (time.time() - _gdelt_last)
@@ -153,6 +168,8 @@ async def gdelt(query: str, max_items: int = 8, timespan: str = "30d") -> list[d
                 dt = datetime.strptime(a.get("seendate", ""), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
             except Exception:
                 pass
+            if as_of is not None and (dt is None or dt > as_of):
+                continue
             out.append({"title": a.get("title", ""), "source": a.get("domain", ""), "date": dt, "via": "GDELT"})
         return out
     except Exception as e:
@@ -160,7 +177,28 @@ async def gdelt(query: str, max_items: int = 8, timespan: str = "30d") -> list[d
         return []
 
 
-async def wikipedia(query: str, max_chars: int = 1500) -> str:
+async def _wikipedia_as_of(c: httpx.AsyncClient, title: str, as_of: datetime, max_chars: int) -> str:
+    r = await c.get(
+        "https://en.wikipedia.org/w/api.php",
+        params={"action": "query", "prop": "revisions", "titles": title, "rvlimit": 1, "rvdir": "older",
+                "rvstart": as_of.strftime("%Y-%m-%dT%H:%M:%SZ"), "rvprop": "ids|timestamp", "format": "json"},
+    )
+    for p in r.json().get("query", {}).get("pages", {}).values():
+        revs = p.get("revisions") or []
+        if not revs:
+            return ""
+        r2 = await c.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={"action": "parse", "oldid": revs[0]["revid"], "prop": "text", "section": 0, "format": "json"},
+        )
+        txt = _html_to_text(r2.json().get("parse", {}).get("text", {}).get("*", ""))
+        txt = re.sub(r"\[\d+\]", "", txt).strip()
+        if txt:
+            return f"Wikipedia '{title}' (revision of {revs[0]['timestamp'][:10]}): {txt[:max_chars]}"
+    return ""
+
+
+async def wikipedia(query: str, max_chars: int = 1500, as_of: datetime | None = None) -> str:
     try:
         async with _client() as c:
             r = await c.get(
@@ -171,6 +209,8 @@ async def wikipedia(query: str, max_chars: int = 1500) -> str:
             if not hits:
                 return ""
             title = hits[0]["title"]
+            if as_of is not None:
+                return await _wikipedia_as_of(c, title, as_of, max_chars)
             r = await c.get(
                 "https://en.wikipedia.org/w/api.php",
                 params={
@@ -240,23 +280,77 @@ async def fred_series(series_id: str) -> str:
         return ""
 
 
-async def fetch_url_text(url: str, max_chars: int = 3500) -> str:
+async def _wayback_snapshot(c: httpx.AsyncClient, url: str, as_of: datetime) -> str | None:
+    """Latest archive.org snapshot taken at or before as_of (backtests only), or None."""
+    r = await c.get(
+        "https://web.archive.org/cdx/search/cdx",
+        params={"url": url, "to": as_of.strftime("%Y%m%d%H%M%S"), "limit": "-1",
+                "filter": "statuscode:200", "fl": "timestamp", "output": "json"},
+    )
+    rows = r.json() if r.status_code == 200 and r.text.strip().startswith("[") else []
+    if len(rows) < 2:
+        return None
+    ts = rows[-1][0]
+    if ts > as_of.strftime("%Y%m%d%H%M%S"):
+        return None
+    return ts
+
+
+async def fetch_url_text(url: str, max_chars: int = 3500, as_of: datetime | None = None) -> str:
+    """Plain-text extract of a page. With as_of (backtests) the page is read from the latest
+    archive.org snapshot before that moment; no snapshot -> empty (never the live page)."""
     m = re.search(r"fred\.stlouisfed\.org/(?:series|graph)/(?:\?id=)?([A-Za-z0-9_]+)", url)
-    if m:
+    if m and as_of is None:
         return await fred_series(m.group(1))
     try:
         async with _client() as c:
-            r = await c.get(url)
+            label = "fetched today"
+            target = url
+            if as_of is not None:
+                ts = await _wayback_snapshot(c, url, as_of)
+                if not ts:
+                    return ""
+                target = f"https://web.archive.org/web/{ts}id_/{url}"
+                label = f"archived {ts[:4]}-{ts[4:6]}-{ts[6:8]}"
+            r = await c.get(target)
         if r.status_code >= 400:
             return ""
         ctype = r.headers.get("content-type", "")
         if "html" not in ctype and "text" not in ctype and "json" not in ctype:
             return ""
         text = _html_to_text(r.text) if "html" in ctype else r.text
-        return f"Page {url} (fetched today): {text[:max_chars]}"
+        return f"Page {url} ({label}): {text[:max_chars]}"
     except Exception as e:
         logger.warning(f"Fetch failed for {url}: {e}")
         return ""
+
+
+def relevant_excerpt(page: str, question_text: str, max_chars: int = 1800) -> str:
+    """Keep the lines of a fetched page that share the most words with the question
+    (pages usually open with menus/boilerplate), in their original order."""
+    if not page:
+        return ""
+    head, _, body = page.partition("): ")
+    lines = [l.strip() for l in body.splitlines() if len(l.strip()) > 25]
+    if not lines:
+        return page[:max_chars]
+    qw = _words(question_text)
+    scored = []
+    for i, l in enumerate(lines):
+        lw = _words(l)
+        hit = len(lw & qw)
+        has_num = 1 if re.search(r"\d", l) else 0
+        scored.append((hit + 0.3 * has_num, i))
+    keep, total = set(), 0
+    for sc, i in sorted(scored, key=lambda x: (-x[0], x[1])):
+        if sc <= 0 or total > max_chars:
+            break
+        keep.add(i)
+        total += len(lines[i]) + 1
+    if not keep:
+        return ""
+    out = "\n".join(lines[i][:400] for i in sorted(keep))
+    return f"{head}):\n{out[:max_chars]}"
 
 
 # ------------------------------------------------------- prediction markets
