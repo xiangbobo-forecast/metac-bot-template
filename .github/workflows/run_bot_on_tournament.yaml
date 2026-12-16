@@ -52,3 +52,8 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
           ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+      - name: Alert if no forecasts posted in 48h
+        # Fails this run (red) when questions opened in the last 48h and the bot forecast on none of them.
+        run: uv run python tools/health_check.py
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
