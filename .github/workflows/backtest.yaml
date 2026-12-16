@@ -1,0 +1,43 @@
+name: Backtest (resolved questions, no posting)
+
+# Manual only. Forecasts RESOLVED MiniBench / FutureEval binary questions offline with research
+# restricted to sources dated before each question opened. Never posts to Metaculus.
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Max resolved binary questions"
+        required: false
+        default: "40"
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - run: uv sync --locked
+      - name: Run backtest
+        run: uv run python tools/backtest.py --limit ${{ github.event.inputs.limit || '40' }} --out backtest_out --max-minutes 300
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # Groq deliberately not given: its free daily token cap is needed by the live bot.
+          GROQ_API_KEY: disabled-for-backtest
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-results
+          path: backtest_out/
