@@ -82,7 +82,7 @@ def resolved_binary_posts(limit: int, cache: Path) -> list[dict]:
         while True:
             d = _get(f"{API}/posts/", {"tournaments": t, "statuses": "resolved", "limit": 100, "offset": off})
             posts += [p for p in d.get("results", []) if (p.get("question") or {}).get("type") == "binary"]
-            if not d.get("next"):
+            if not d.get("next") or not d.get("results") or off >= 1500:
                 break
             off += 100
     out = []
