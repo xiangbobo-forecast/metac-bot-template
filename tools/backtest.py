@@ -72,21 +72,27 @@ def _get(url: str, params: dict | None = None) -> dict:
     return {}
 
 
-def resolved_binary_posts(limit: int, cache: Path) -> list[dict]:
+def resolved_binary_posts(limit: int, cache: Path, tournaments=TOURNAMENTS, skip: set | None = None) -> list[dict]:
     f = cache / "posts.json"
     if f.exists():
         return json.loads(f.read_text())
+    skip = skip or set()
     posts = []
-    for t in TOURNAMENTS:
+    for t in tournaments:
         off = 0
         while True:
-            d = _get(f"{API}/posts/", {"tournaments": t, "statuses": "resolved", "limit": 100, "offset": off})
+            d = _get(f"{API}/posts/", {"tournaments": t, "statuses": "resolved", "forecast_type": "binary", "limit": 100, "offset": off})
             posts += [p for p in d.get("results", []) if (p.get("question") or {}).get("type") == "binary"]
             if not d.get("next") or not d.get("results") or off >= 1500:
                 break
             off += 100
+    seen = set()
+    posts = [p for p in posts if p["id"] not in skip and not (p["id"] in seen or seen.add(p["id"]))]
+    posts.sort(key=lambda p: (p.get("question") or {}).get("open_time") or "", reverse=True)
     out = []
     for p in posts:
+        if len(out) >= limit:
+            break
         det = _get(f"{API}/posts/{p['id']}/")
         time.sleep(1.2)
         if det["question"].get("resolution") in ("yes", "no"):
@@ -247,7 +253,10 @@ async def amain(args):
     out = Path(args.out)
     cache = out / "cache"
     cache.mkdir(parents=True, exist_ok=True)
-    posts = resolved_binary_posts(args.limit, cache)
+    tournaments = tuple(int(t) for t in args.tournaments.split(",")) if args.tournaments else TOURNAMENTS
+    skip = {int(x) for x in args.skip_ids.split(",") if x.strip()} if args.skip_ids else set()
+    posts = resolved_binary_posts(args.limit, cache, tournaments, skip)
+    posts = posts[args.shard :: args.nshards]
     logger.info(f"{len(posts)} resolved binary questions")
     bot = make_bot()
     deadline = time.time() + args.max_minutes * 60
@@ -282,5 +291,9 @@ if __name__ == "__main__":
     ap.add_argument("--limit", type=int, default=40)
     ap.add_argument("--out", default="backtest_out")
     ap.add_argument("--max-minutes", type=float, default=270)
+    ap.add_argument("--tournaments", default="", help="comma-separated tournament ids (default MiniBench+Fall FutureEval)")
+    ap.add_argument("--skip-ids", default="", help="comma-separated post ids already backtested")
+    ap.add_argument("--shard", type=int, default=0)
+    ap.add_argument("--nshards", type=int, default=1)
     ap.add_argument("--per-question-minutes", type=float, default=15)
     asyncio.run(amain(ap.parse_args()))
