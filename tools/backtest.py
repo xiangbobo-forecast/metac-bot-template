@@ -212,6 +212,12 @@ def configs(rec: dict) -> dict[str, float | None]:
             out["E_new_mean+critic_clamp2"] = clamp((statistics.mean(n) + c) / 2, 0.02, 0.98)
             out["F_new_median+critic_clamp2"] = clamp((statistics.median(n) + c) / 2, 0.02, 0.98)
             out["G_critic_only_clamp2"] = clamp(c, 0.02, 0.98)
+            out["I_new_mean+critic_shrink50to35"] = clamp(0.5 * (statistics.mean(n) + c) / 2 + 0.5 * 0.35, 0.02, 0.98)
+    if o:
+        out["H_old_median_shrink50to35"] = clamp(0.5 * statistics.median(o) + 0.5 * 0.35, 0.02, 0.98)
+    if rec["live"] is not None:
+        out["live_shrink50to35"] = 0.5 * rec["live"] + 0.5 * 0.35
+    out["base_35"] = 0.35
     out["base_50"] = 0.5
     return out
 

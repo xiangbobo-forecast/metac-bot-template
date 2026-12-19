@@ -181,6 +181,8 @@ class FallTemplateBot2026(ForecastBot):
     # questions): a critic model reviews the ensemble and gives its own probability; the final is a
     # simple mean of the ensemble mean and the critic, clamped to 2-98%.
     BINARY_CLAMP = (0.02, 0.98)
+    BINARY_SHRINK = 0.5  # weight on BINARY_PRIOR; 0 disables
+    BINARY_PRIOR = 0.35
     binary_aggregate: str = "mean"  # "mean" or "median" of the ensemble samples
     use_critic: bool = True
     CRITIC_MODEL = "gemini/gemini-3.5-flash"
@@ -333,6 +335,7 @@ class FallTemplateBot2026(ForecastBot):
             - Mention the latest data value if a data series is involved.
             - Note base rates or history only if the material supports them.
             - Say clearly if the material is thin or not directly relevant. Do not invent facts. Do not forecast.
+            - A page marked 'WARNING: ... JavaScript' may show blank tables or zero counts that are not real; never report those as data.
 
             Question: {question.question_text}
             Resolution criteria: {(question.resolution_criteria or '')[:1200]}
@@ -528,6 +531,11 @@ class FallTemplateBot2026(ForecastBot):
                     self._critic_notes[self._qkey(question)] = f"ensemble {ens:.1%}, critic {crit:.1%}"
             except Exception as e:
                 logger.warning(f"Critic failed for {question.page_url} ({str(e)[:160]}); using ensemble only")
+        # Shrink toward a base rate (Dec 2026 diagnosis): on 33 resolved live binaries the bot showed no
+        # discrimination (AUC ~0.32) while YES resolved ~30%; p' = (1-w)*p + w*prior cut Brier
+        # 0.325 -> 0.257 live and 0.217 -> 0.200 on the 17-question backtest.
+        if self.BINARY_SHRINK > 0:
+            final = (1 - self.BINARY_SHRINK) * final + self.BINARY_SHRINK * self.BINARY_PRIOR
         lo, hi = self.BINARY_CLAMP
         final = max(lo, min(hi, final))
         logger.info(f"Binary aggregate for {question.page_url}: samples {vals} -> {final:.3f}")

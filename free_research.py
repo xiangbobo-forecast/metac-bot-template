@@ -319,10 +319,34 @@ async def fetch_url_text(url: str, max_chars: int = 3500, as_of: datetime | None
         if "html" not in ctype and "text" not in ctype and "json" not in ctype:
             return ""
         text = _html_to_text(r.text) if "html" in ctype else r.text
-        return f"Page {url} ({label}): {text[:max_chars]}"
+        note = dynamic_page_note(r.text, text) if "html" in ctype else ""
+        return f"Page {url} ({label}{note}): {text[:max_chars]}"
     except Exception as e:
         logger.warning(f"Fetch failed for {url}: {e}")
         return ""
+
+
+_JS_HINTS = re.compile(
+    r"enable javascript|javascript is required|you need to enable|loading\.\.\.|please wait|"
+    r"__next_data__|id=\"root\"|id=\"app\"|ng-app|data-reactroot|window\.__",
+    re.I,
+)
+_EMPTY_VALUE_HINTS = re.compile(r"\b(?:total[^\n]{0,30}?:\s*0\b|no (?:records|results|data|incidents) (?:found|available)|showing 0)", re.I)
+
+
+def dynamic_page_note(raw_html: str, text: str) -> str:
+    """Pages that fill their data in with JavaScript read as empty or as zero counts when fetched
+    statically (e.g. UKMTO's incidents portal read as 'Total alerts: 0' on a question that resolved
+    YES). Flag them so neither the summarizer nor the forecaster treats the blank as data."""
+    words = len(text.split())
+    js = bool(_JS_HINTS.search(raw_html[:200000]))
+    zero = bool(_EMPTY_VALUE_HINTS.search(text))
+    if zero or (js and words < 600) or words < 80:
+        return (
+            "; WARNING: this page likely loads its data with JavaScript, so this static copy may show empty "
+            "tables or zero counts that are NOT the real values; do not treat missing/zero figures on it as evidence"
+        )
+    return ""
 
 
 def relevant_excerpt(page: str, question_text: str, max_chars: int = 1800) -> str:
