@@ -1,0 +1,41 @@
+name: Smoke test full pipeline (resolved questions, no posting)
+
+# Runs on pushes that touch this file (any branch) or manually. Forecasts a few RESOLVED binary
+# questions end to end with publish disabled. Groq key is the live one: only used as the parser
+# fallback here (the ensemble's Groq slot is replaced by gemini-3.1-flash-lite in the script).
+on:
+  workflow_dispatch:
+    inputs:
+      ids:
+        description: "Resolved post ids"
+        required: false
+        default: "46942 46902 46850"
+  push:
+    paths:
+      - .github/workflows/smoke_pipeline.yaml
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - run: uv sync --locked
+      - name: Full pipeline on resolved questions (no posting)
+        run: uv run python tools/pipeline_smoke.py ${{ github.event.inputs.ids || '46942 46902 46850' }} 2>&1 | tee smoke.log; exit ${PIPESTATUS[0]}
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-log
+          path: smoke.log
