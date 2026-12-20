@@ -54,6 +54,7 @@ from free_research import (
     google_news,
     heuristic_query,
     market_anchors,
+    relevant_excerpt,
     wikipedia,
 )
 from llm_guard import GuardedForecaster, guarded_invoke, GROQ_FALLBACKS, fit_for_model
@@ -64,6 +65,17 @@ logger = logging.getLogger(__name__)
 
 HELPER_MODEL = "gemini/gemini-3.1-flash-lite"
 HELPER_FALLBACK_MODEL = "gemini/gemini-3.5-flash"
+
+# Backtests set AS_OF to a resolved question's open time: prompts then say "Today is <that date>"
+# and research only uses sources dated before it (see tools/backtest.py). None = live.
+AS_OF: datetime | None = None
+
+
+def now_utc() -> datetime:
+    return AS_OF or datetime.now(timezone.utc)
+
+
+SOURCE_EXTRACT_MARKER = "=== RESOLUTION SOURCE PAGE EXTRACT"
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -165,6 +177,23 @@ class FallTemplateBot2026(ForecastBot):
     )
     _binary_sample_counter: dict = {}
 
+    # Binary post-processing (Dec 2026, chosen by tools/backtest.py on resolved MiniBench/FutureEval
+    # questions): a critic model reviews the ensemble and gives its own probability; the final is a
+    # simple mean of the ensemble mean and the critic, clamped to 2-98%.
+    BINARY_CLAMP = (0.02, 0.98)
+    BINARY_SHRINK = 0.5  # weight on BINARY_PRIOR; 0 disables
+    BINARY_PRIOR = 0.35
+    binary_aggregate: str = "median"  # "mean" or "median" of the ensemble samples
+    use_critic: bool = False
+    CRITIC_MODEL = "gemini/gemini-3.5-flash"
+    _research_by_q: dict = {}
+    _binary_rationales: dict = {}
+    _critic_notes: dict = {}
+
+    @staticmethod
+    def _qkey(question) -> str:
+        return str(getattr(question, "id_of_post", None) or question.page_url)
+
     async def run_research(self, question: MetaculusQuestion) -> str:
         async with self._concurrency_limiter:
             try:
@@ -173,9 +202,10 @@ class FallTemplateBot2026(ForecastBot):
                 logger.warning(f"Research pipeline failed for {question.page_url}: {e}")
                 research = (
                     f"Research brief unavailable (research tools failed on "
-                    f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}). Rely on the question text."
+                    f"{now_utc().strftime('%Y-%m-%d')}). Rely on the question text."
                 )
             logger.info(f"Found Research for URL {question.page_url}:\n{research}")
+            self._research_by_q[self._qkey(question)] = research
             return research
 
     async def _helper_invoke(self, prompt: str) -> str:
@@ -236,7 +266,7 @@ class FallTemplateBot2026(ForecastBot):
         raise last
 
     async def _write_queries(self, question: MetaculusQuestion) -> dict:
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = now_utc().strftime("%Y-%m-%d")
         prompt = clean_indents(
             f"""
             Today is {today}. Write web search queries to research this forecasting question.
@@ -266,22 +296,29 @@ class FallTemplateBot2026(ForecastBot):
         }
 
     async def _free_research(self, question: MetaculusQuestion) -> str:
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = now_utc().strftime("%Y-%m-%d")
         q = await self._write_queries(question)
         urls = extract_urls(
             question.resolution_criteria or "", question.fine_print or "", question.background_info or ""
         )[:3]
-        tasks = [google_news(nq, 8, days=(30 if i == 0 else None)) for i, nq in enumerate(q["news_queries"])]
-        tasks.append(gdelt(q["news_queries"][0], 8))
-        tasks.append(wikipedia(q["wiki_query"]))
-        tasks.extend(fetch_url_text(u) for u in urls)
-        tasks.append(market_anchors(q["market_query"], question.question_text))
+        as_of = AS_OF
+        tasks = [
+            google_news(nq, 8, days=(30 if i == 0 else None), as_of=as_of) for i, nq in enumerate(q["news_queries"])
+        ]
+        tasks.append(gdelt(q["news_queries"][0], 8, as_of=as_of))
+        tasks.append(wikipedia(q["wiki_query"], as_of=as_of))
+        tasks.extend(fetch_url_text(u, 30000, as_of=as_of) for u in urls)
+        if as_of is None:
+            tasks.append(market_anchors(q["market_query"], question.question_text))
+        else:  # live markets would leak the outcome of a resolved question
+            tasks.append(asyncio.sleep(0, result="Prediction markets: not used in backtest."))
         results = await asyncio.gather(*tasks, return_exceptions=True)
         results = [r if not isinstance(r, BaseException) else "" for r in results]
         n_news = len(q["news_queries"]) + 1
         headlines = [it for r in results[:n_news] if isinstance(r, list) for it in r]
         wiki = results[n_news] or ""
-        pages = [r for r in results[n_news + 1 : n_news + 1 + len(urls)] if r]
+        full_pages = [r for r in results[n_news + 1 : n_news + 1 + len(urls)] if r]
+        pages = [p[:3500] for p in full_pages]
         markets = results[-1] or "Prediction markets: lookup failed."
         headline_text = format_headlines(headlines, 16)
         raw = (
@@ -298,6 +335,7 @@ class FallTemplateBot2026(ForecastBot):
             - Mention the latest data value if a data series is involved.
             - Note base rates or history only if the material supports them.
             - Say clearly if the material is thin or not directly relevant. Do not invent facts. Do not forecast.
+            - A page marked 'WARNING: ... JavaScript' may show blank tables or zero counts that are not real; never report those as data.
 
             Question: {question.question_text}
             Resolution criteria: {(question.resolution_criteria or '')[:1200]}
@@ -316,6 +354,19 @@ class FallTemplateBot2026(ForecastBot):
         if fred:
             parts.append(fred)
         parts.append(markets)
+        # The forecaster also reads the resolution source itself (lines most related to the question),
+        # not only the summarizer's paraphrase of it.
+        extracts = [
+            relevant_excerpt(p, question.question_text + " " + (question.resolution_criteria or "")[:600], 1500)
+            for p in full_pages
+            if not p.startswith("FRED ")
+        ]
+        extracts = [e for e in extracts if e]
+        if extracts:
+            parts.append(
+                f"{SOURCE_EXTRACT_MARKER} (raw text from page(s) named in the resolution criteria; "
+                "check the date shown; may be outdated or partial) ===\n" + "\n\n".join(extracts)[:3500]
+            )
         return "\n\n".join(parts)
 
     @staticmethod
@@ -379,7 +430,9 @@ class FallTemplateBot2026(ForecastBot):
             f"# SUMMARY\n*Question*: {question.question_text}\n"
             f"*Final Prediction*: {report_type.make_readable_prediction(aggregated_prediction)}\n"
             f"*Bot*: {self.__class__.__name__}, forecaster {self._forecaster.last_model_used}, "
-            f"{round(time_spent_in_minutes, 1)} min\n\n{forecasts_text}\n\n"
+            f"{round(time_spent_in_minutes, 1)} min\n\n{forecasts_text}\n"
+            + (f"*Critic review*: {self._critic_notes[self._qkey(question)]}\n" if self._qkey(question) in self._critic_notes else "")
+            + "\n"
             f"# RESEARCH\n{research_text}\n\n"
             f"# FORECASTS\n{rationales_text}\n"
         )
@@ -409,7 +462,7 @@ class FallTemplateBot2026(ForecastBot):
             Your research assistant says:
             {research}
 
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            Today is {now_utc().strftime("%Y-%m-%d")}.
 
             Before answering you write:
             (a) The time left until the outcome to the question is known.
@@ -451,12 +504,90 @@ class FallTemplateBot2026(ForecastBot):
             num_validation_samples=self._structure_output_validation_samples,
             additional_instructions=parsing_instructions,
         )
-        decimal_pred = max(0.01, min(0.99, binary_prediction.prediction_in_decimal))
+        lo, hi = self.BINARY_CLAMP
+        decimal_pred = max(lo, min(hi, binary_prediction.prediction_in_decimal))
+        self._binary_rationales.setdefault(self._qkey(question), []).append((ens_model, decimal_pred, reasoning))
 
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {decimal_pred}."
         )
         return ReasonedPrediction(prediction_value=decimal_pred, reasoning=reasoning)
+
+    async def _aggregate_predictions(self, predictions, question):
+        if not isinstance(question, BinaryQuestion) or not predictions:
+            return await super()._aggregate_predictions(predictions, question)
+        vals = [float(p) for p in predictions]
+        if self.binary_aggregate == "median":
+            import statistics
+            ens = float(statistics.median(vals))
+        else:
+            ens = sum(vals) / len(vals)
+        final = ens
+        if self.use_critic:
+            try:
+                crit = await self._critic_probability(question, vals)
+                if crit is not None:
+                    final = (ens + crit) / 2
+                    self._critic_notes[self._qkey(question)] = f"ensemble {ens:.1%}, critic {crit:.1%}"
+            except Exception as e:
+                logger.warning(f"Critic failed for {question.page_url} ({str(e)[:160]}); using ensemble only")
+        # Shrink toward a base rate (Dec 2026 diagnosis): on 33 resolved live binaries the bot showed no
+        # discrimination (AUC ~0.32) while YES resolved ~30%; p' = (1-w)*p + w*prior cut Brier
+        # 0.325 -> 0.257 live and 0.217 -> 0.200 on the 17-question backtest.
+        if self.BINARY_SHRINK > 0:
+            final = (1 - self.BINARY_SHRINK) * final + self.BINARY_SHRINK * self.BINARY_PRIOR
+        lo, hi = self.BINARY_CLAMP
+        final = max(lo, min(hi, final))
+        logger.info(f"Binary aggregate for {question.page_url}: samples {vals} -> {final:.3f}")
+        return final
+
+    def _critic_prompt(self, question: BinaryQuestion, vals: list[float]) -> str:
+        key = self._qkey(question)
+        research = self._research_by_q.get(key, "(research unavailable)")
+        rats = self._binary_rationales.get(key, [])[-len(vals):]
+        views = "\n\n".join(
+            f"--- Forecaster {i + 1}: {p:.0%} ---\n..." + " ".join(r.split())[-1500:]
+            for i, (_, p, r) in enumerate(rats)
+        ) or "\n".join(f"Forecaster {i + 1}: {p:.0%}" for i, p in enumerate(vals))
+        return clean_indents(
+            f"""
+            You are a skeptical senior forecaster reviewing a team's forecasts before submission.
+            Today is {now_utc().strftime("%Y-%m-%d")}.
+
+            Question: {question.question_text}
+
+            Resolution criteria (read them literally):
+            {(question.resolution_criteria or '')[:2500]}
+
+            {(question.fine_print or '')[:1200]}
+
+            Research brief:
+            {research[:7000]}
+
+            The team's forecasts and the end of their reasoning:
+            {views}
+
+            Review them. Check in particular:
+            1. Does the reasoning match the exact resolution criteria, source, threshold and deadline?
+            2. How much time is left? Short windows favour the status quo; things that have not happened
+               yet usually do not happen in the next days or weeks unless something is already scheduled.
+            3. Is any claim not supported by the research (invented facts, stale information)?
+            4. Base rate for this kind of event, and whether the team is overconfident in either direction.
+            Then give your own independent probability. Keep it brief (under 250 words).
+            The last thing you write is: "Probability: ZZ%", 0-100
+            """
+        )
+
+    async def _critic_probability(self, question: BinaryQuestion, vals: list[float]) -> float | None:
+        prompt = self._critic_prompt(question, vals)
+        text = await self._forecaster.invoke_specific(self.CRITIC_MODEL, prompt)
+        m = re.findall(r"Probability:\s*\**\s*([0-9]+(?:\.[0-9]+)?)\s*%", text)
+        if not m:
+            logger.warning(f"Critic gave no parsable probability for {question.page_url}")
+            return None
+        p = float(m[-1]) / 100
+        logger.info(f"Critic for {question.page_url}: {p:.3f} (ensemble samples {vals})\n{text[-1200:]}")
+        return max(0.0, min(1.0, p))
 
     ##################################### MULTIPLE CHOICE QUESTIONS #####################################
 
@@ -484,7 +615,7 @@ class FallTemplateBot2026(ForecastBot):
             Your research assistant says:
             {research}
 
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            Today is {now_utc().strftime("%Y-%m-%d")}.
 
             Before answering you write:
             (a) The time left until the outcome to the question is known.
@@ -564,7 +695,7 @@ class FallTemplateBot2026(ForecastBot):
             Your research assistant says:
             {research}
 
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            Today is {now_utc().strftime("%Y-%m-%d")}.
 
             {lower_bound_message}
             {upper_bound_message}
@@ -675,7 +806,7 @@ class FallTemplateBot2026(ForecastBot):
             Your research assistant says:
             {research}
 
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            Today is {now_utc().strftime("%Y-%m-%d")}.
 
             {lower_bound_message}
             {upper_bound_message}

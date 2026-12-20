@@ -1,23 +1,65 @@
 name: Backtest (resolved questions, no posting)
 
-# Manual only. Forecasts RESOLVED MiniBench / FutureEval binary questions offline with research
-# restricted to sources dated before each question opened. Never posts to Metaculus.
+# Manual only. Forecasts RESOLVED binary questions offline with research restricted to sources dated
+# before each question opened. Never posts to Metaculus.
 on:
   workflow_dispatch:
     inputs:
       limit:
-        description: "Max resolved binary questions"
+        description: "Max resolved binary questions (across all shards)"
         required: false
         default: "40"
+      tournaments:
+        description: "Comma-separated tournament ids (empty = MiniBench + Fall FutureEval)"
+        required: false
+        default: ""
+      skip_ids:
+        description: "Comma-separated post ids already backtested"
+        required: false
+        default: ""
+      smoke_ids:
+        description: "Resolved post ids for the full-pipeline smoke test (empty = skip)"
+        required: false
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
 jobs:
+  smoke:
+    if: ${{ github.event.inputs.smoke_ids != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - run: uv sync --locked
+      - name: Full pipeline on resolved questions (no posting)
+        run: uv run python tools/pipeline_smoke.py ${{ github.event.inputs.smoke_ids }} 2>&1 | tee smoke.log; exit ${PIPESTATUS[0]}
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: disabled-for-backtest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-log
+          path: smoke.log
+
   backtest:
     runs-on: ubuntu-latest
     timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,7 +71,10 @@ jobs:
           version: "0.13.1"
       - run: uv sync --locked
       - name: Run backtest
-        run: uv run python tools/backtest.py --limit ${{ github.event.inputs.limit || '40' }} --out backtest_out --max-minutes 300
+        run: >-
+          uv run python tools/backtest.py --limit ${{ github.event.inputs.limit || '40' }} --out backtest_out
+          --max-minutes 300 --shard ${{ matrix.shard }} --nshards 2
+          --tournaments "${{ github.event.inputs.tournaments }}" --skip-ids "${{ github.event.inputs.skip_ids }}"
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -39,5 +84,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: backtest-results
+          name: backtest-results-shard${{ matrix.shard }}
           path: backtest_out/
