@@ -183,8 +183,8 @@ class FallTemplateBot2026(ForecastBot):
     BINARY_CLAMP = (0.02, 0.98)
     BINARY_SHRINK = 0.5  # weight on BINARY_PRIOR; 0 disables
     BINARY_PRIOR = 0.35
-    binary_aggregate: str = "mean"  # "mean" or "median" of the ensemble samples
-    use_critic: bool = True
+    binary_aggregate: str = "median"  # "mean" or "median" of the ensemble samples
+    use_critic: bool = False
     CRITIC_MODEL = "gemini/gemini-3.5-flash"
     _research_by_q: dict = {}
     _binary_rationales: dict = {}
