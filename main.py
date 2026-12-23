@@ -53,6 +53,7 @@ from free_research import (
     gdelt,
     google_news,
     heuristic_query,
+    keenable_research,
     market_anchors,
     relevant_excerpt,
     wikipedia,
@@ -308,6 +309,10 @@ class FallTemplateBot2026(ForecastBot):
         tasks.append(gdelt(q["news_queries"][0], 8, as_of=as_of))
         tasks.append(wikipedia(q["wiki_query"], as_of=as_of))
         tasks.extend(fetch_url_text(u, 30000, as_of=as_of) for u in urls)
+        # Keenable web search (2 searches + 2 page reads, keyless; empty on error/429). Kept second-to-last.
+        tasks.append(keenable_research(
+            q["news_queries"][:2], question.question_text, question.resolution_criteria or "", urls, as_of=as_of
+        ))
         if as_of is None:
             tasks.append(market_anchors(q["market_query"], question.question_text))
         else:  # live markets would leak the outcome of a resolved question
@@ -320,15 +325,16 @@ class FallTemplateBot2026(ForecastBot):
         full_pages = [r for r in results[n_news + 1 : n_news + 1 + len(urls)] if r]
         pages = [p[:3500] for p in full_pages]
         markets = results[-1] or "Prediction markets: lookup failed."
+        web = results[-2] if isinstance(results[-2], str) else ""
         headline_text = format_headlines(headlines, 16)
         raw = (
             f"NEWS HEADLINES (newest first):\n{headline_text or 'none found'}\n\n"
-            f"{wiki}\n\n" + "\n\n".join(pages)
+            f"{wiki}\n\n" + (f"{web}\n\n" if web else "") + "\n\n".join(pages)
         )[:24000]
         summary_prompt = clean_indents(
             f"""
             Today is {today}. You are a research assistant for a forecaster. Using ONLY the material below
-            (dated news headlines, a Wikipedia extract, and pages named in the resolution criteria),
+            (dated news headlines, a Wikipedia extract, web search results, and pages named in the resolution criteria),
             write a research brief of at most 300 words for the question.
             - Lead with the most recent relevant facts, each with its date (YYYY-MM-DD) and source name.
             - State the current status relative to the resolution criteria and any scheduled dates/deadlines.
@@ -350,7 +356,7 @@ class FallTemplateBot2026(ForecastBot):
             logger.warning(f"Summarizer failed, using raw headlines: {e}")
             summary = "Recent headlines:\n" + (headline_text[:2500] or "none found")
         fred = "\n".join(p for p in pages if p.startswith("FRED "))
-        parts = [f"Research brief compiled {today} (UTC) from Google News, GDELT, Wikipedia and resolution-source pages:", summary.strip()]
+        parts = [f"Research brief compiled {today} (UTC) from Google News, GDELT, Wikipedia, " + ("Keenable web search, " if web else "") + "and resolution-source pages:", summary.strip()]
         if fred:
             parts.append(fred)
         parts.append(markets)

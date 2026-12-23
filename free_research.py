@@ -546,3 +546,76 @@ def format_headlines(items: list[dict], max_items: int = 14) -> str:
 def heuristic_query(question_text: str, n_words: int = 8) -> str:
     words = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-\.']*", question_text) if w.lower() not in _STOP]
     return " ".join(words[:n_words])
+
+
+# ------------------------------------------------------- Keenable web search (keyless by default)
+
+import keenable  # noqa: E402
+
+KEENABLE_SEARCHES = 2     # per question
+KEENABLE_FETCHES = 2      # full pages read per question (live only)
+KEENABLE_KEEP = 4         # results passed on to the summarizer
+_SKIP_HOSTS = ("news.google.com", "msn.com", "ainvest.com", "newsbreak.com", "biztoc.com", "ground.news",
+               "flipboard.com", "reddit.com", "x.com", "twitter.com", "facebook.com", "youtube.com", "tiktok.com",
+               "quora.com", "pinterest.com")
+
+
+def _host(u: str) -> str:
+    h = (urllib.parse.urlparse(u).hostname or "").lower()
+    return h[4:] if h.startswith("www.") else h
+
+
+async def keenable_research(queries: list[str], question_text: str, resolution: str = "",
+                            skip_urls: list[str] | None = None, as_of: datetime | None = None) -> str:
+    """Up to 2 Keenable searches + 2 page fetches. Returns a text block for the summarizer, or "" when
+    Keenable is off, rate-limited or fails. In backtests (as_of set) only pages published and indexed
+    before as_of are used, with no cards and no fetch (a fetch returns today's page)."""
+    if not keenable.enabled() or not queries:
+        return ""
+    qs = list(dict.fromkeys(q for q in queries if q))[:KEENABLE_SEARCHES]
+    objective = (
+        f"Find dated facts that bear on this forecasting question: {question_text.strip()[:400]} "
+        f"It resolves on: {' '.join(resolution.split())[:300]} "
+        "Prefer official sources, primary data and original reporting by major outlets; skip opinion pieces and pundit forecasts."
+    )
+    kw = {"max_results": 5, "snippet_max_length": 900, "exclude_domains": list(_SKIP_HOSTS)}
+    if as_of is not None:
+        ts = as_of.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        kw.update(published_before=ts, acquired_before=ts, disable_cards=True)
+    lists = await asyncio.gather(*(keenable.asearch(q, objective, **kw) for q in qs), return_exceptions=True)
+    skip = {keenable.norm_url(u) for u in (skip_urls or [])}
+    rows, seen = [], set(skip)
+    for i in range(5):  # interleave: best of each query first
+        for lst in lists:
+            if isinstance(lst, list) and i < len(lst):
+                r = lst[i]
+                k = keenable.norm_url(r["url"])
+                if k in seen or _host(r["url"]) in _SKIP_HOSTS:
+                    continue
+                if as_of is not None and (r["published"] is None or r["published"] > as_of):
+                    continue
+                seen.add(k)
+                rows.append(r)
+    rows = rows[:KEENABLE_KEEP]
+    if not rows:
+        return ""
+    pages = {}
+    if as_of is None:
+        to_fetch = [r["url"] for r in rows if not r["card"]][:KEENABLE_FETCHES]
+        try:
+            pages = await keenable.afetch(to_fetch, 15000)
+        except Exception:
+            pages = {}
+    lines = []
+    for r in rows:
+        date = _fmt_date(r["published"])
+        src = "Keenable data card" if r["card"] else _host(r["url"])
+        p = pages.get(keenable.norm_url(r["url"]))
+        body = ""
+        if p:
+            body = relevant_excerpt(f"page ({r['url']}): \n{p['content']}", question_text + " " + resolution[:400], 1300)
+            body = body.partition("):\n")[2] or body
+        if not body:
+            body = re.sub(r"\s+", " ", r["snippet"])[:600]
+        lines.append(f"- [{date}] {r['title'][:160]} ({src}) {r['url'] if not r['card'] else ''}\n  {body.strip()}")
+    return ("WEB SEARCH RESULTS (Keenable; check each date):\n" + "\n".join(lines))[:5000]

@@ -46,6 +46,7 @@ jobs:
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          KEENABLE_API_KEY: ${{ secrets.KEENABLE_API_KEY }}  # optional; empty = keyless Keenable
           GROQ_API_KEY: disabled-for-backtest
       - uses: actions/upload-artifact@v4
         if: always()
@@ -78,6 +79,7 @@ jobs:
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          KEENABLE_API_KEY: ${{ secrets.KEENABLE_API_KEY }}  # optional; empty = keyless Keenable
           # Groq deliberately not given: its free daily token cap is needed by the live bot.
           GROQ_API_KEY: disabled-for-backtest
       - name: Upload results
