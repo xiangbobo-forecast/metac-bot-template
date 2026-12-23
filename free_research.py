@@ -552,12 +552,47 @@ def heuristic_query(question_text: str, n_words: int = 8) -> str:
 
 import keenable  # noqa: E402
 
-KEENABLE_SEARCHES = 2     # per question
-KEENABLE_FETCHES = 2      # full pages read per question (live only)
-KEENABLE_KEEP = 4         # results passed on to the summarizer
+# Sizing (2026-12-23, "max Keenable within free-model headroom"): Keenable itself is not the limit
+# (free key ~100k req/month ~ 3,300/day; this uses ~8 per question). The limit is what the free
+# summarizer reads well: survey of bot results says 2-5 good sources beats flooding. So: 4 searches,
+# read up to 4 full pages chosen by relevance + officialness, pass at most 7 results, block <= 9,000 chars.
+KEENABLE_SEARCHES = 4     # per question (3 news queries + 1 official/primary-source query)
+KEENABLE_FETCHES = 4      # full pages read per question (live only)
+KEENABLE_KEEP = 7         # results passed on to the summarizer
+KEENABLE_BLOCK_CHARS = 9000
+KEENABLE_PAGE_CHARS = 1500  # excerpt per fully read page
 _SKIP_HOSTS = ("news.google.com", "msn.com", "ainvest.com", "newsbreak.com", "biztoc.com", "ground.news",
                "flipboard.com", "reddit.com", "x.com", "twitter.com", "facebook.com", "youtube.com", "tiktok.com",
                "quora.com", "pinterest.com")
+
+
+_OFFICIAL_SUFFIX = (".gov", ".mil", ".int", ".edu", ".gov.uk", ".gc.ca", ".gov.au", ".europa.eu", ".un.org",
+                    ".who.int", ".imf.org", ".worldbank.org", ".oecd.org", ".federalreserve.gov", ".bls.gov",
+                    ".census.gov", ".noaa.gov", ".nasa.gov", ".sec.gov", ".fda.gov", ".cdc.gov")
+_MAJOR_NEWS = ("reuters.com", "apnews.com", "bloomberg.com", "ft.com", "wsj.com", "nytimes.com", "bbc.com",
+               "bbc.co.uk", "theguardian.com", "economist.com", "cnbc.com", "politico.com", "axios.com",
+               "washingtonpost.com", "aljazeera.com", "nature.com", "science.org")
+
+
+_TRACKING = re.compile(r"^(rev|utm_[a-z]+|ref|fbclid|gclid|mc_cid|mc_eid|cmpid|src)$", re.I)
+
+
+def _dedupe_key(u: str) -> str:
+    """norm_url without tracking/cache-buster params (ukmto.org PDFs come back with and without ?rev=)."""
+    pr = urllib.parse.urlparse(u)
+    q = [(k, v) for k, v in urllib.parse.parse_qsl(pr.query) if not _TRACKING.match(k)]
+    return keenable.norm_url(urllib.parse.urlunparse(pr._replace(query=urllib.parse.urlencode(q), fragment="")))
+
+
+def _source_bonus(u: str, resolution_hosts: set[str]) -> float:
+    h = _host(u)
+    if h in resolution_hosts or any(h.endswith("." + r) for r in resolution_hosts):
+        return 1.0   # the site the question resolves on
+    if h.endswith(_OFFICIAL_SUFFIX) or h.startswith(("gov.", "www.gov.")):
+        return 0.6
+    if h.endswith(_MAJOR_NEWS) or h in _MAJOR_NEWS:
+        return 0.3
+    return 0.0
 
 
 def _host(u: str) -> str:
@@ -566,44 +601,73 @@ def _host(u: str) -> str:
 
 
 async def keenable_research(queries: list[str], question_text: str, resolution: str = "",
-                            skip_urls: list[str] | None = None, as_of: datetime | None = None) -> str:
-    """Up to 2 Keenable searches + 2 page fetches. Returns a text block for the summarizer, or "" when
-    Keenable is off, rate-limited or fails. In backtests (as_of set) only pages published and indexed
-    before as_of are used, with no cards and no fetch (a fetch returns today's page)."""
+                            skip_urls: list[str] | None = None, as_of: datetime | None = None,
+                            meta: dict | None = None) -> str:
+    """Up to KEENABLE_SEARCHES searches + KEENABLE_FETCHES page reads. Pages to read are picked by
+    relevance to the question + officialness (resolution-source site > government/official > major
+    outlet), newest first on ties. Returns a text block for the summarizer, or "" when Keenable is
+    off, rate-limited or fails. In backtests (as_of set) only pages published and indexed before
+    as_of are used, with no cards and no fetch (a fetch returns today's page).
+    If `meta` is given it is filled with what was used (for the per-question source log)."""
+    meta = meta if meta is not None else {}
+    meta.update(searches=0, results=0, pages_read=0, urls=[], hosts=[], calls=0, r429=0)
+    c0, r0 = keenable.STATS["calls"], keenable.STATS["r429"]
     if not keenable.enabled() or not queries:
+        meta["skipped"] = "off" if not keenable.enabled() else "no queries"
         return ""
     qs = list(dict.fromkeys(q for q in queries if q))[:KEENABLE_SEARCHES]
+    meta["searches"] = len(qs)
     objective = (
         f"Find dated facts that bear on this forecasting question: {question_text.strip()[:400]} "
         f"It resolves on: {' '.join(resolution.split())[:300]} "
         "Prefer official sources, primary data and original reporting by major outlets; skip opinion pieces and pundit forecasts."
     )
-    kw = {"max_results": 5, "snippet_max_length": 900, "exclude_domains": list(_SKIP_HOSTS)}
+    kw = {"max_results": 6, "snippet_max_length": 900, "exclude_domains": list(_SKIP_HOSTS)}
     if as_of is not None:
         ts = as_of.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         kw.update(published_before=ts, acquired_before=ts, disable_cards=True)
     lists = await asyncio.gather(*(keenable.asearch(q, objective, **kw) for q in qs), return_exceptions=True)
-    skip = {keenable.norm_url(u) for u in (skip_urls or [])}
-    rows, seen = [], set(skip)
-    for i in range(5):  # interleave: best of each query first
-        for lst in lists:
-            if isinstance(lst, list) and i < len(lst):
-                r = lst[i]
-                k = keenable.norm_url(r["url"])
-                if k in seen or _host(r["url"]) in _SKIP_HOSTS:
-                    continue
-                if as_of is not None and (r["published"] is None or r["published"] > as_of):
-                    continue
-                seen.add(k)
-                rows.append(r)
-    rows = rows[:KEENABLE_KEEP]
-    if not rows:
+    skip = {_dedupe_key(u) for u in (skip_urls or [])}
+    res_hosts = {_host(u) for u in (skip_urls or []) if u}
+    res_hosts |= {_host(u) for u in extract_urls(resolution)}
+    res_hosts.discard("")
+    qtext = question_text + " " + resolution[:600]
+    cands, seen = [], set(skip)
+    for qi, lst in enumerate(lists):
+        if not isinstance(lst, list):
+            continue
+        for rank, r in enumerate(lst):
+            k = _dedupe_key(r["url"])
+            if k in seen or _host(r["url"]) in _SKIP_HOSTS:
+                continue
+            if as_of is not None and (r["published"] is None or r["published"] > as_of):
+                continue
+            seen.add(k)
+            rel = relevance(r["title"] + " " + r["snippet"][:600], qtext)
+            r = dict(r)
+            r["score"] = rel + _source_bonus(r["url"], res_hosts) - 0.05 * rank
+            cands.append(r)
+    meta["calls"] = keenable.STATS["calls"] - c0
+    meta["r429"] = keenable.STATS["r429"] - r0
+    if not cands:
+        meta["skipped"] = "no results (or 429/error)"
         return ""
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    cands.sort(key=lambda r: (round(r["score"], 2), r["published"] or epoch), reverse=True)
+    rows, per_host = [], {}
+    for r in cands:  # at most 4 results from one site, so one source cannot crowd out the rest
+        h = _host(r["url"])
+        if per_host.get(h, 0) >= 4:
+            continue
+        per_host[h] = per_host.get(h, 0) + 1
+        rows.append(r)
+        if len(rows) >= KEENABLE_KEEP:
+            break
     pages = {}
     if as_of is None:
         to_fetch = [r["url"] for r in rows if not r["card"]][:KEENABLE_FETCHES]
         try:
-            pages = await keenable.afetch(to_fetch, 15000)
+            pages = await keenable.afetch(to_fetch, 20000)
         except Exception:
             pages = {}
     lines = []
@@ -613,9 +677,16 @@ async def keenable_research(queries: list[str], question_text: str, resolution: 
         p = pages.get(keenable.norm_url(r["url"]))
         body = ""
         if p:
-            body = relevant_excerpt(f"page ({r['url']}): \n{p['content']}", question_text + " " + resolution[:400], 1300)
+            body = relevant_excerpt(f"page ({r['url']}): \n{p['content']}", qtext, KEENABLE_PAGE_CHARS)
             body = body.partition("):\n")[2] or body
+            if body:
+                meta["pages_read"] += 1
         if not body:
             body = re.sub(r"\s+", " ", r["snippet"])[:600]
         lines.append(f"- [{date}] {r['title'][:160]} ({src}) {r['url'] if not r['card'] else ''}\n  {body.strip()}")
-    return ("WEB SEARCH RESULTS (Keenable; check each date):\n" + "\n".join(lines))[:5000]
+        meta["urls"].append(r["url"])
+        meta["hosts"].append(src)
+    meta["results"] = len(rows)
+    meta["calls"] = keenable.STATS["calls"] - c0
+    meta["r429"] = keenable.STATS["r429"] - r0
+    return ("WEB SEARCH RESULTS (Keenable; newest/most official first; check each date):\n" + "\n".join(lines))[:KEENABLE_BLOCK_CHARS]

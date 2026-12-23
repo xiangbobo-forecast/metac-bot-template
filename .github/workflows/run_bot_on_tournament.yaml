@@ -23,6 +23,8 @@ jobs:
   forecast_job:
     runs-on: ubuntu-latest # determines the machine that will run the job - keep as is
     timeout-minutes: 40
+    permissions:
+      contents: write   # only to append the per-question source log to branch research-log
     steps: # sets up the steps that will be run in order
       # setup repository with all necessary dependencies - keep as is
       - name: Check out repository
@@ -53,6 +55,44 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
           ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+      - name: Save per-question source log
+        # One JSON line per researched question: which sources fed the brief (Keenable URLs/pages,
+        # Google News/GDELT counts, Wikipedia, resolution pages, markets). Artifact + branch research-log.
+        if: always()
+        continue-on-error: true
+        run: |
+          f=research_sources.jsonl
+          if [ ! -s "$f" ]; then echo "no questions researched this run"; exit 0; fi
+          n=$(wc -l < $f)
+          echo "### Research sources: $n question(s)" >> $GITHUB_STEP_SUMMARY
+          jq -r '"- \(.url) | Keenable results \(.keenable.results // 0), pages read \(.keenable.pages_read // 0)\(if .keenable.skipped then " (" + .keenable.skipped + ")" else "" end) | news \(.google_news)+gdelt \(.gdelt) | res pages \(.resolution_pages)"' $f >> $GITHUB_STEP_SUMMARY || true
+          mkdir -p /tmp/rl && cp $f /tmp/rl/run.jsonl
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for i in 1 2 3; do
+            rm -rf /tmp/logrepo
+            if git ls-remote --exit-code origin research-log >/dev/null 2>&1; then
+              git clone -q --depth 1 --branch research-log "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" /tmp/logrepo
+            else
+              mkdir /tmp/logrepo && cd /tmp/logrepo && git init -q -b research-log && git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" && cd -
+            fi
+            cd /tmp/logrepo
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            cat /tmp/rl/run.jsonl >> research_sources.jsonl
+            git add research_sources.jsonl
+            git commit -qm "source log: $n question(s), run ${{ github.run_id }}"
+            if git push -q origin research-log; then echo "appended $n line(s) to research-log"; cd - >/dev/null; break; fi
+            cd - >/dev/null; sleep 5
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: research-sources-${{ github.run_id }}
+          path: research_sources.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
+        continue-on-error: true
       - name: Alert if no forecasts posted in 48h
         # Fails this run (red) when questions opened in the last 48h and the bot forecast on none of them.
         run: uv run python tools/health_check.py

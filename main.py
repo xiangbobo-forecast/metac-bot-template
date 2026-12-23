@@ -67,6 +67,33 @@ logger = logging.getLogger(__name__)
 HELPER_MODEL = "gemini/gemini-3.1-flash-lite"
 HELPER_FALLBACK_MODEL = "gemini/gemini-3.5-flash"
 
+# Summarizer input cap. ~28k chars ~ 7k tokens: far inside Gemini flash-lite's free per-minute token
+# limit (the binding free limit there is requests/day, which this does not change). On the Groq
+# fallback fit_for_model() trims to 18k chars. Was 24k before Keenable was raised to 4 searches/4 pages.
+RAW_MATERIAL_CHARS = 28000
+
+# Per-question source log (one JSON line per researched question), so accuracy can later be compared
+# with/without Keenable. The workflow uploads it as an artifact and appends it to branch research-log.
+SOURCE_LOG = os.environ.get("RESEARCH_SOURCE_LOG", "research_sources.jsonl")
+
+
+def _log_sources(question, info: dict) -> None:
+    try:
+        row = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "as_of": AS_OF.isoformat() if AS_OF else None,
+            "post_id": getattr(question, "id_of_post", None),
+            "question_id": getattr(question, "id_of_question", None),
+            "url": getattr(question, "page_url", None),
+            "type": type(question).__name__,
+            "title": (getattr(question, "question_text", "") or "")[:200],
+            **info,
+        }
+        with open(SOURCE_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+    except Exception as e:  # logging must never block a forecast
+        logger.warning(f"source log failed: {e}")
+
 # Backtests set AS_OF to a resolved question's open time: prompts then say "Today is <that date>"
 # and research only uses sources dated before it (see tools/backtest.py). None = live.
 AS_OF: datetime | None = None
@@ -275,7 +302,9 @@ class FallTemplateBot2026(ForecastBot):
             "news_queries": 3 short Google News queries (3-7 words each): one for the main subject's latest status,
                one per key resolution condition, one for a base rate / historical comparison;
             "wiki_query": 1-4 words naming the best Wikipedia article;
-            "market_query": 2-4 keywords to find the same event on prediction markets (Polymarket/Kalshi/Manifold).
+            "market_query": 2-4 keywords to find the same event on prediction markets (Polymarket/Kalshi/Manifold);
+            "source_query": 1 web search query (4-10 words) that finds the official/primary source or latest data
+               the question resolves on (name the agency, dataset, index or official page if the criteria name one).
 
             Question: {question.question_text}
             Resolution criteria: {(question.resolution_criteria or '')[:1500]}
@@ -294,6 +323,8 @@ class FallTemplateBot2026(ForecastBot):
             "news_queries": nq,
             "wiki_query": data.get("wiki_query") or base,
             "market_query": data.get("market_query") or heuristic_query(question.question_text, 5),
+            "source_query": (data.get("source_query") if isinstance(data.get("source_query"), str) else "")
+            or (heuristic_query(question.question_text, 6) + " official data"),
         }
 
     async def _free_research(self, question: MetaculusQuestion) -> str:
@@ -309,9 +340,11 @@ class FallTemplateBot2026(ForecastBot):
         tasks.append(gdelt(q["news_queries"][0], 8, as_of=as_of))
         tasks.append(wikipedia(q["wiki_query"], as_of=as_of))
         tasks.extend(fetch_url_text(u, 30000, as_of=as_of) for u in urls)
-        # Keenable web search (2 searches + 2 page reads, keyless; empty on error/429). Kept second-to-last.
+        # Keenable web search (up to 4 searches + 4 page reads; empty on error/429). Kept second-to-last.
+        kmeta: dict = {}
         tasks.append(keenable_research(
-            q["news_queries"][:2], question.question_text, question.resolution_criteria or "", urls, as_of=as_of
+            [q["source_query"]] + q["news_queries"][:3], question.question_text, question.resolution_criteria or "",
+            urls, as_of=as_of, meta=kmeta,
         ))
         if as_of is None:
             tasks.append(market_anchors(q["market_query"], question.question_text))
@@ -330,7 +363,7 @@ class FallTemplateBot2026(ForecastBot):
         raw = (
             f"NEWS HEADLINES (newest first):\n{headline_text or 'none found'}\n\n"
             f"{wiki}\n\n" + (f"{web}\n\n" if web else "") + "\n\n".join(pages)
-        )[:24000]
+        )[:RAW_MATERIAL_CHARS]
         summary_prompt = clean_indents(
             f"""
             Today is {today}. You are a research assistant for a forecaster. Using ONLY the material below
@@ -355,6 +388,18 @@ class FallTemplateBot2026(ForecastBot):
         except Exception as e:
             logger.warning(f"Summarizer failed, using raw headlines: {e}")
             summary = "Recent headlines:\n" + (headline_text[:2500] or "none found")
+        _log_sources(question, {
+            "google_news": sum(len(r) for r in results[: n_news - 1] if isinstance(r, list)),
+            "gdelt": len(results[n_news - 1]) if isinstance(results[n_news - 1], list) else 0,
+            "headlines_used": min(16, len(headlines)),
+            "wikipedia": bool(wiki),
+            "resolution_pages": len(full_pages),
+            "resolution_urls": urls,
+            "markets": bool(results[-1]) and "failed" not in str(results[-1])[:200] and as_of is None,
+            "keenable": {**kmeta, "in_brief": bool(web), "chars": len(web)},
+            "raw_chars": len(raw),
+            "raw_truncated": len(raw) >= RAW_MATERIAL_CHARS,
+        })
         fred = "\n".join(p for p in pages if p.startswith("FRED "))
         parts = [f"Research brief compiled {today} (UTC) from Google News, GDELT, Wikipedia, " + ("Keenable web search, " if web else "") + "and resolution-source pages:", summary.strip()]
         if fred:

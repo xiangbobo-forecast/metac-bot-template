@@ -174,3 +174,4 @@ cython_debug/
 
 # Local scratch/temp scripts
 temp/
+research_sources.jsonl
