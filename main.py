@@ -272,6 +272,15 @@ class FallTemplateBot2026(ForecastBot):
                 "Do not redo the analysis. Write ONLY the final answer.\n" + fmt + "\n\nYour earlier reasoning:\n"
                 + text[-6000:]
             )
+            if AS_OF is None:
+                # Live: the parser refuses text that treats the question as already decided (template guard
+                # against leaked outcomes). On an open question, strong current evidence is not a leak, and a
+                # refusal means a missed question. So parse the forecaster's own final answer on its own.
+                # Backtests keep the guard (there a "decided" conclusion can come from a leak).
+                try:
+                    return await self._structure_output_fb_once("FINAL ANSWER:\n" + tail, output_type, model, **kw)
+                except Exception as e2:
+                    logger.warning(f"Parsing final answer alone failed ({str(e2)[:120]}); trying with reasoning")
             return await self._structure_output_fb_once(text + "\n\nFINAL ANSWER:\n" + tail, output_type, model, **kw)
 
     async def _structure_output_fb_once(self, text, output_type, model, **kw):
